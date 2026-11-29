@@ -1,0 +1,20 @@
+{
+  "name": "gas-bigquery-sales-summary",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "build": "tsc",
+    "push": "npm run build && clasp push -f",
+    "open": "clasp open-script"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@google/clasp": "^3.4.1",
+    "@types/google-apps-script": "^2.0.18",
+    "typescript": "^7.0.2"
+  }
+}

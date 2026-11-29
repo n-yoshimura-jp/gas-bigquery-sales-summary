@@ -1,0 +1,833 @@
+GAS × TypeScript × BigQuery で営業データを自動集計する手順書
+
+============================================================
+この手順書について
+============================================================
+
+事前準備で空のスプレッドシートを作り、そのスプレッドシートに紐づけたGAS（TypeScriptで書きます）を動かします。GASはBigQueryに入れた営業データをSQLで取得して「売上」シートに書き込み、月別・担当者別に集計して「集計」シートに書き出します。最後に、毎日自動で実行されるように設定します。
+
+データの流れです。
+
+  BigQuery（Google Cloud プロジェクト bigquery-api の sales_demo.sales テーブル）
+     │  ① SQLで取得（bigquery.ts）
+     ▼
+  ② データを検証し、月別・担当者別に集計（sales.ts）
+     │  ③ ①と②がすべて成功してから書き込み（main.ts）
+     ▼
+  事前準備で作ったスプレッドシートの「売上」シート（取得したデータ）と
+  「集計」シート（集計結果）を、丸ごと書き直します（シートがなければ作ります）
+
+GASから実行する関数は次の2つです。
+
+  関数                やること
+  ------------------  ------------------------------------------------------
+  importAndSummarize  BigQueryから「売上」シートに取り込み、続けて「集計」シートを作ります
+  createDailyTrigger  importAndSummarize を毎日9時台に自動で実行します（任意）
+
+集計のイメージです。
+
+  「売上」シート（BigQueryから取り込みます）
+  注文番号  日付        担当者  顧客     商品      数量     単価     金額
+  S-0001    2026/09/01  佐藤    顧客A社  ノートPC     2  150,000  300,000
+  S-0002    2026/09/03  鈴木    顧客B社  モニター     3   30,000   90,000
+  ...（2026年9月〜11月の30行）
+
+  「集計」シート（自動で作られます）
+  月       担当者  件数  数量合計  売上合計
+  2026/09  鈴木       3        12   558,000
+  2026/09  佐藤       3        16   450,000
+  ...
+
+名前は次のように決めています。
+
+  対象                                   名前
+  -------------------------------------  ------------------------------------
+  Google Cloud のプロジェクト名          bigquery-api
+  BigQuery のデータセット／テーブル      sales_demo ／ sales
+  ローカルのフォルダ・GASのプロジェクト  gas-bigquery-sales-summary
+  スプレッドシート（事前準備で作る）     営業実績集計
+
+完成したときのフォルダ構成です。
+
+gas-bigquery-sales-summary/
+├── sample-data/
+│   └── sales.csv        # BigQueryに入れるサンプルデータ
+├── src/
+│   ├── config.ts        # シート名やテーブル名などの設定値
+│   ├── sheet.ts         # 紐づいたスプレッドシートを取得する部品
+│   ├── bigquery.ts      # BigQueryでSQLを実行し、結果をシートに書ける形にする
+│   ├── sales.ts         # 検証と集計のロジック（シートもBigQueryも触らない関数）
+│   └── main.ts          # GASから実行する2つの関数
+├── dist/
+│   ├── appsscript.json  # GASの設定ファイル（claspが作り、手で書き換えます）
+│   └── *.js             # tsc の出力（自動で作られます）
+├── tsconfig.json        # TypeScriptの設定
+├── package.json
+├── package-lock.json    # 入れたパッケージの正確なバージョン（自動で作られます。Gitに入れます）
+├── .gitignore
+└── .clasp.json          # claspの設定（自動で作られます。Gitには入れません）
+
+作業の流れは「空のスプレッドシートを作る → Google CloudでBigQueryを準備する → スプレッドシートに紐づいたGASプロジェクトを作る → src にTypeScriptを書く → npm run push（tscで型チェックとJavaScriptへの変換 → claspでアップロード）→ GASのエディタで実行する」です。
+
+
+============================================================
+ステップ0：事前準備
+============================================================
+
+どれも最初の1回だけ行えばOKです。
+
+  □ Googleアカウント
+  □ Google Chrome などのブラウザ
+  □ ターミナル（Finder の「アプリケーション」→「ユーティリティ」→「ターミナル」）
+  □ テキストエディタ（VS Code、Cursor など）
+  □ Node.js 22以上
+      ターミナルで次を実行し、v22 以上の番号が表示されればOKです
+        node -v
+      「command not found」と表示される場合や、番号が古い場合は、次のコマンドで入れます（Homebrew が必要です）
+        brew install node
+
+■ 0-1. Apps Script API をオンにする
+
+  1) ブラウザで https://script.google.com/home/usersettings を開きます
+  2) 「Google Apps Script API」の右のスイッチをクリックして「オン」にします
+
+オフのままだと、ステップ2の clasp の操作がエラーになります。
+
+■ 0-2. 使うGoogleアカウントをそろえる
+
+Google Cloud の設定（ステップ1）、clasp のログイン（ステップ2-2）、GASのエディタでの実行（ステップ5以降）は、すべて同じGoogleアカウントで行ってください。同じアカウントなら、BigQueryの権限を追加する必要はありません。
+
+■ 0-3. 空のスプレッドシートを作る
+
+GASを紐づけるスプレッドシートを、ここで1つ作ります。
+
+  1) ブラウザで https://sheets.new を開きます（空のスプレッドシートが新しく作られます）
+     ※ Googleドライブ（https://drive.google.com/）の左上の「＋ 新規」→「Google スプレッドシート」→「空白のスプレッドシート」でも作れます
+  2) 左上の「無題のスプレッドシート」をクリックし、「営業実績集計」と入力して Enter を押します
+  3) メニューの「ファイル」→「設定」をクリックします
+  4) 「全般」タブの「タイムゾーン」が「(GMT+09:00) Tokyo」になっていることを確かめます。違っていれば選び直して、「設定を保存」をクリックします
+  5) ブラウザのアドレスバーのURLから、スプレッドシートIDをコピーして控えます
+       https://docs.google.com/spreadsheets/d/【この部分がスプレッドシートID】/edit
+
+  【メモ】スプレッドシートID：______________________________
+
+スプレッドシートIDは、ステップ2-3でGASを紐づけるときに使います。シートは「シート1」のままでかまいません。「売上」「集計」シートは、GASの初回の実行で自動的に作られます。
+
+
+============================================================
+ステップ1：Google Cloud で BigQuery を使えるようにする
+============================================================
+
+Google Cloud コンソール（ブラウザの画面）で操作します。
+
+■ 1-1. Google Cloud コンソールを開く
+
+  1) ブラウザで https://console.cloud.google.com/ を開きます
+  2) 使うGoogleアカウントでログインします
+  3) 初回だけ利用規約が表示されるので、国を「日本」にして、同意のチェックを入れて「同意して続行」をクリックします
+
+■ 1-2. プロジェクトを作る
+
+  1) 画面左上の「Google Cloud」のロゴの右にある、プロジェクト選択ボタンをクリックします
+     （「プロジェクトを選択」またはプロジェクト名が表示されている部分です）
+  2) 表示されたダイアログの右上の「新しいプロジェクト」をクリックします
+  3) 次のように入力します
+     - プロジェクト名：bigquery-api
+     - プロジェクト ID：名前の下に自動で表示されます（必要に応じて変更します）
+     - 組織：「組織なし」（必要に応じて変更します）
+     - 親リソース：「組織なし」（必要に応じて変更します）
+  4) 「作成」をクリックします
+  5) 作成までしばらく待ち、右上のベルのアイコンに完了の通知が出たら、その通知の「プロジェクトを選択」をクリックします
+  6) 画面上部のプロジェクト選択ボタンの表示が bigquery-api になっていることを確かめます
+
+プロジェクトIDはステップ6で使います。プロジェクト名（bigquery-api）やプロジェクト番号（数字だけのもの）ではなく、IDの方を控えてください。IDは、プロジェクト選択ボタンをクリックすると、一覧の「ID」の列で確かめられます。
+
+  【メモ】プロジェクトID：______________________________
+
+■ 1-3. 課金を設定する（A か B のどちらかを選びます）
+
+  ● A. 課金なしで試す（BigQuery サンドボックス）
+    - ステップ1-4へ進みます
+    - この手順書の内容は、サンドボックスの範囲で最後まで試せます
+
+  ● B. 課金を有効にする（本格的に使う場合・毎日の自動実行を続ける場合）
+    ※ サンドボックスのままだとテーブルが60日で消え、ステップ7-3の自動実行が毎日エラーになります
+    1) 画面上部のプロジェクト選択ボタンが bigquery-api になっていることを確かめてから、
+       検索バーに「お支払い」と入力し、候補の「お支払い」をクリックします
+    2) 「このプロジェクトには請求先アカウントがありません」と表示されたら、
+       「請求先アカウントをリンク」をクリックします
+       - 請求先アカウントがまだない場合は「請求先アカウントを作成」から、
+         画面の案内に従ってクレジットカードなどを登録します
+    3) リンクする請求先アカウントを選び、「アカウントを設定」をクリックします
+
+    【推奨】予算アラートを設定する（高額請求の防止）
+    1) 「お支払い」の画面の左メニューで「予算と上限」をクリックし、上部の「新規作成」をクリックします
+    2) 名前を入力し、対象のプロジェクト（bigquery-api）を選んで「次へ」をクリックします
+    3) 予算額（例：1,000円）を入力して「次へ」をクリックします
+    4) しきい値（50% / 90% / 100% など）を確認して「終了」をクリックします
+
+■ 1-4. BigQuery API を有効にする
+
+  1) 画面上部の検索バーに「BigQuery API」と入力し、候補の「BigQuery API」をクリックします
+  2) 「有効にする」ボタンがあればクリックします
+     - 「管理」ボタンが表示されている場合は、すでに有効なのでそのままでかまいません
+
+■ 1-5. コンソールで BigQuery が動くことを確かめる
+
+  1) 画面上部の検索バーに「BigQuery」と入力し、候補の「BigQuery」をクリックします
+     （BigQuery Studio の画面が開きます。左に「エクスプローラ」、右にエディタが並ぶ画面です）
+  2) エディタ（「無題のクエリ」などのタブ）が開いていなければ、
+     「SQL クエリ」またはタブの横の「＋」をクリックして、新しいエディタを開きます
+  3) 次のSQLを貼り付けて、エディタの上の「実行」をクリックします
+
+  SELECT name, SUM(number) AS total
+  FROM `bigquery-public-data.usa_names.usa_1910_2013`
+  WHERE state = 'TX'
+  GROUP BY name
+  ORDER BY total DESC
+  LIMIT 5
+
+  4) 画面下の「クエリ結果」に、名前と数値が5行表示されれば成功です
+     ※ 実行する前に、エディタの右上に「このクエリを実行すると ○○ MB が処理されます」
+       と表示されます。この処理量が料金の目安です（この例は数十MB程度で、無料枠に収まります）
+
+■ 1-6. サンプルデータのCSVを作る
+
+ターミナルで次を実行し、ホームフォルダの下に作業フォルダを作って移動します。
+
+  mkdir -p ~/gas-bigquery-sales-summary/sample-data
+  cd ~/gas-bigquery-sales-summary
+
+続けて、次の「cat から EOF まで」の33行をまとめてコピーしてターミナルに貼り付け、Enter を押します。sample-data/sales.csv が UTF-8 で作られます。
+
+cat > sample-data/sales.csv <<'EOF'
+order_id,sale_date,staff,customer,product,quantity,unit_price,amount
+S-0001,2026-09-01,佐藤,顧客A社,ノートPC,2,150000,300000
+S-0002,2026-09-03,鈴木,顧客B社,モニター,3,30000,90000
+S-0003,2026-09-07,田中,顧客C社,キーボード,5,8000,40000
+S-0004,2026-09-09,高橋,顧客D社,ノートPC,1,150000,150000
+S-0005,2026-09-11,佐藤,顧客E社,マウス,10,3000,30000
+S-0006,2026-09-15,鈴木,顧客A社,ノートPC,3,150000,450000
+S-0007,2026-09-17,田中,顧客B社,モニター,2,30000,60000
+S-0008,2026-09-22,高橋,顧客C社,キーボード,4,8000,32000
+S-0009,2026-09-25,佐藤,顧客D社,モニター,4,30000,120000
+S-0010,2026-09-29,鈴木,顧客E社,マウス,6,3000,18000
+S-0011,2026-10-01,田中,顧客A社,ノートPC,2,150000,300000
+S-0012,2026-10-05,高橋,顧客B社,モニター,5,30000,150000
+S-0013,2026-10-07,佐藤,顧客C社,ノートPC,1,150000,150000
+S-0014,2026-10-09,鈴木,顧客D社,キーボード,8,8000,64000
+S-0015,2026-10-14,田中,顧客E社,マウス,12,3000,36000
+S-0016,2026-10-16,高橋,顧客A社,ノートPC,4,150000,600000
+S-0017,2026-10-20,佐藤,顧客B社,キーボード,3,8000,24000
+S-0018,2026-10-22,鈴木,顧客C社,モニター,2,30000,60000
+S-0019,2026-10-27,田中,顧客D社,モニター,3,30000,90000
+S-0020,2026-10-30,高橋,顧客E社,マウス,5,3000,15000
+S-0021,2026-11-02,佐藤,顧客A社,モニター,6,30000,180000
+S-0022,2026-11-04,鈴木,顧客B社,ノートPC,2,150000,300000
+S-0023,2026-11-06,田中,顧客C社,ノートPC,3,150000,450000
+S-0024,2026-11-10,高橋,顧客D社,キーボード,6,8000,48000
+S-0025,2026-11-12,佐藤,顧客E社,ノートPC,2,150000,300000
+S-0026,2026-11-16,鈴木,顧客A社,マウス,8,3000,24000
+S-0027,2026-11-18,田中,顧客B社,キーボード,2,8000,16000
+S-0028,2026-11-20,高橋,顧客C社,ノートPC,2,150000,300000
+S-0029,2026-11-24,佐藤,顧客D社,マウス,4,3000,12000
+S-0030,2026-11-26,鈴木,顧客E社,モニター,1,30000,30000
+EOF
+
+作れたか確かめます。次を実行して「31 sample-data/sales.csv」（見出し1行＋データ30行）と表示されればOKです。
+
+  wc -l sample-data/sales.csv
+
+  列          意味      BigQueryの型
+  ----------  --------  ------------
+  order_id    注文番号  STRING
+  sale_date   日付      DATE
+  staff       担当者    STRING
+  customer    顧客      STRING
+  product     商品      STRING
+  quantity    数量      INTEGER
+  unit_price  単価      INTEGER
+  amount      金額      INTEGER（数量 × 単価）
+
+2026年9月〜11月の3か月分、30行です。担当者名と顧客名は架空のものです。
+
+■ 1-7. データセットを作る
+
+  1) BigQuery の画面（ステップ1-5）の左の「エクスプローラ」で、プロジェクトID（bigquery-api-…）の行にマウスを合わせ、右に出る「︙」（その他の操作）をクリックします
+  2) メニューの「データセットを作成」をクリックします
+  3) 右に開いた「データセットを作成」の画面で、次のように入力します
+
+     項目                  入力する値
+     --------------------  ------------------------------
+     データセット ID       sales_demo
+     データのロケーション  asia-northeast1（東京）
+
+  4) ほかの項目はそのままで、一番下の「データセットを作成」をクリックします
+  5) エクスプローラで、プロジェクトIDの左の「▶」をクリックして開き、sales_demo が表示されればOKです
+
+■ 1-8. CSVからテーブルを作る
+
+  1) エクスプローラで sales_demo の行にマウスを合わせ、右に出る「︙」をクリックして「テーブルを作成」を選びます
+  2) 右に開いた「テーブルを作成」の画面で、上から順に次のように設定します
+
+     項目                      設定する値
+     ------------------------  ------------------------------------------------
+     【ソース】
+     テーブルの作成元          アップロード
+     ファイルを選択            「参照」をクリックし、sales.csv を選びます（下の※）
+     ファイル形式              CSV（ファイルを選ぶと自動で CSV になります）
+     【送信先】
+     プロジェクト              bigquery-api-…（自動で入ります）
+     データセット              sales_demo（自動で入ります）
+     テーブル                  sales
+     【スキーマ】
+     自動検出                  チェックを入れません
+     テキストとして編集        スイッチをオンにし、出てきた入力欄に次の1行を貼り付けます
+       order_id:STRING,sale_date:DATE,staff:STRING,customer:STRING,product:STRING,quantity:INTEGER,unit_price:INTEGER,amount:INTEGER
+     【詳細オプション】        クリックして開きます
+     スキップするヘッダー行    1
+
+     ※ ファイルを選ぶ画面で ⌘ + Shift + G を押し、~/gas-bigquery-sales-summary/sample-data/sales.csv と入力して Enter を押し、「開く」をクリックします
+
+  3) 一番下の「テーブルを作成」をクリックします
+  4) エクスプローラで sales_demo の左の「▶」を開き、sales が表示されればOKです
+
+■ 1-9. SQLで確かめる
+
+  1) 「SQL クエリ」またはタブの横の「＋」をクリックして、新しいエディタを開きます
+  2) ①のSQLを貼り付けて「実行」をクリックし、画面下の「クエリ結果」を確かめます
+  3) エディタの中身をすべて消して（⌘ + A → delete）②のSQLを貼り付け、「実行」をクリックします
+
+  ① 全件を表示する（30行が表示されればOKです）
+
+  SELECT * FROM `sales_demo.sales` ORDER BY sale_date, order_id
+
+  ② 月ごとの件数と売上を表示する（次の3行が表示されればOKです）
+
+  SELECT FORMAT_DATE('%Y-%m', sale_date) AS month, COUNT(*) AS orders, SUM(amount) AS total
+  FROM `sales_demo.sales`
+  GROUP BY month
+  ORDER BY month
+
+    month    orders    total
+    2026-09      10  1290000
+    2026-10      10  1489000
+    2026-11      10  1660000
+
+
+============================================================
+ステップ2：プロジェクトを作る
+============================================================
+
+ここからはターミナルで、ステップ1-6で作った gas-bigquery-sales-summary フォルダの中で作業します。ターミナルを閉じた場合は、最初に次を実行してフォルダに移動します（以降のステップも同じです）。
+
+  cd ~/gas-bigquery-sales-summary
+
+■ 2-1. パッケージを入れる
+
+次の3つを、1行ずつ実行します。
+
+  npm init -y
+  mkdir src dist
+  npm install -D @google/clasp typescript @types/google-apps-script
+
+■ 2-2. Googleアカウントでログインする
+
+  npx clasp login
+
+  1) ブラウザが開き、Googleアカウントを選ぶ画面が表示されるので、ステップ1と同じアカウントをクリックします
+  2) clasp がアクセスの許可を求める画面が表示されたら、「続行」（画面によっては「許可」）をクリックします
+     （チェックボックスが表示された場合は、すべてにチェックを入れます）
+  3) ブラウザに完了のメッセージが表示されたら、そのタブを閉じます
+  4) ターミナルに「You are logged in as （メールアドレス）.」と表示されればOKです。ステップ1と同じアカウントか確かめます
+
+ログイン情報（トークン）は、ホームフォルダの ~/.clasprc.json に保存されます。このトークンには、GASの操作だけでなく、Google Cloud 全体を操作できる権限（cloud-platform）も含まれます。このファイルは絶対にGitに入れたり、人に渡したりしないでください。
+
+しばらく使わないときは npx clasp logout を実行します。ただし、これはMacのファイルを消すだけです。トークンを完全に無効にするには、Googleアカウントの「セキュリティ → サードパーティ製のアプリとサービス」（https://myaccount.google.com/connections）で、claspのアクセスを削除します。ファイルが漏れた場合も、ここで削除してから npx clasp login し直します。
+
+■ 2-3. スプレッドシートに紐づいたGASプロジェクトを作る
+
+次のコマンドの「ここにスプレッドシートID」を、ステップ0-3で控えたスプレッドシートIDに置き換えてから実行します（両側の " は残します）。
+
+  npx clasp create-script --parentId "ここにスプレッドシートID" --title "gas-bigquery-sales-summary" --rootDir dist
+
+ターミナルに次の2行が表示されれば成功です。
+
+  Created new script: https://script.google.com/d/…/edit
+  Bound to document: https://drive.google.com/open?id=…（スプレッドシートID）
+
+ステップ0-3のスプレッドシートに紐づいたGASプロジェクトができ、ローカルには .clasp.json が作られます。スプレッドシートを開き、メニューの「拡張機能」→「Apps Script」をクリックすると、このGASプロジェクトが開くことでも確かめられます。
+
+  ※ 「Bound to document」の行が表示されない場合は、--parentId を付け忘れています。スプレッドシートに紐づかないプロジェクトができているので、.clasp.json を削除して（rm .clasp.json）、コマンドを実行し直してください
+  ※ 「Project file already exists.」と表示された場合は、すでに .clasp.json があります。前に作ったGASプロジェクトを使わないなら、.clasp.json を削除してから実行し直します
+
+続けて、dist の中身を確かめます。
+
+  ls dist
+
+appsscript.json だけが表示されればOKです。Code.js など、ほかのファイルが表示された場合は削除します（例：rm dist/Code.js）。
+
+
+============================================================
+ステップ3：設定ファイルを用意する
+============================================================
+
+ここからは、テキストエディタでファイルを作ったり書き換えたりします。VS Code の場合は、ターミナルで gas-bigquery-sales-summary フォルダにいる状態で code . を実行するか、VS Code の「ファイル」→「フォルダーを開く」でこのフォルダを開きます。
+
+■ 3-1. dist/appsscript.json（全文）
+
+claspが作った dist/appsscript.json をエディタで開き、中身をすべて消して、次の全文を貼り付けて保存します。
+
+{
+  "timeZone": "Asia/Tokyo",
+  "dependencies": {
+    "enabledAdvancedServices": [
+      { "userSymbol": "BigQuery", "serviceId": "bigquery", "version": "v2" }
+    ]
+  },
+  "exceptionLogging": "STACKDRIVER",
+  "runtimeVersion": "V8",
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/spreadsheets.currentonly",
+    "https://www.googleapis.com/auth/script.scriptapp",
+    "https://www.googleapis.com/auth/bigquery.readonly"
+  ]
+}
+
+  項目                     意味
+  -----------------------  ----------------------------------------------------
+  timeZone                 スクリプトのタイムゾーンです。ステップ0-3のスプレッドシートのタイムゾーンと同じにします
+  enabledAdvancedServices  GASの「BigQueryサービス（高度なサービス）」を有効にします。コードから BigQuery という名前で使えます
+  oauthScopes              このスクリプトが使う権限の一覧です
+
+  権限                      用途
+  ------------------------  ------------------------------------------
+  spreadsheets.currentonly  紐づいたスプレッドシートだけの読み書き
+  script.scriptapp          トリガーの作成（createDailyTrigger）
+  bigquery.readonly         BigQueryでのクエリの実行（読み取り用）
+
+oauthScopes を書かないと、GASがコードから自動で判断し、必要より広い権限を求めることがあります。明示しておくと、必要な権限だけを求めていることがひと目で分かります。
+
+spreadsheets.currentonly は、このスクリプトが紐づいているスプレッドシートだけを読み書きできる権限です。自分のほかのスプレッドシートには触れません。
+
+■ 3-2. tsconfig.json（プロジェクトの直下）
+
+gas-bigquery-sales-summary フォルダの直下（package.json と同じ場所）に、新しいファイル tsconfig.json を作り、次の全文を貼り付けて保存します。
+
+{
+  "compilerOptions": {
+    "target": "ES2019",
+    "lib": ["ES2019"],
+    "rootDir": "src",
+    "outDir": "dist",
+    "strict": true,
+    "types": ["google-apps-script"]
+  },
+  "include": ["src"]
+}
+
+■ 3-3. package.json の scripts
+
+package.json をエディタで開きます。npm init -y が作った次の部分を探します。
+
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+
+この3行を、次の5行に置き換えて保存します（最後の }, のカンマも含めて置き換えます）。
+
+  "scripts": {
+    "build": "tsc",
+    "push": "npm run build && clasp push -f",
+    "open": "clasp open-script"
+  },
+
+■ 3-4. .gitignore（プロジェクトの直下）
+
+gas-bigquery-sales-summary フォルダの直下に、新しいファイル .gitignore を作り、次の内容を貼り付けて保存します。
+
+node_modules/
+dist/*.js
+.clasp.json
+.clasprc.json
+
+
+============================================================
+ステップ4：コードを書く
+============================================================
+
+役割ごとに5つのファイルに分けます。各ファイルは、そのまま貼り付けられるように全文を載せています。
+
+src フォルダに、4-1〜4-5 の5つのファイル（config.ts、sheet.ts、bigquery.ts、sales.ts、main.ts）を新しく作り、それぞれ「■」の見出しの次の行から、コードの終わり（次の説明文や次の「■」の見出しの手前）までを貼り付けて保存します。
+
+5つとも作ったら、ターミナルで次を実行して、型チェックだけを行います（ファイルは出力されません）。何も表示されずに終われば成功です。エラーが表示されたら、貼り付けた内容を見直してください。
+
+  npx tsc --noEmit
+
+ここでは import / export を使いません。GASは、プロジェクト内のすべての .js ファイルを1つのグローバル空間で動かすので、別のファイルの関数や定数をそのまま呼べます。TypeScriptも、import / export のないファイル同士は互いに参照できるものとして型チェックします。
+
+関数名の末尾に _ を付けると、GASの実行メニューに表示されなくなります（GASの仕様です）。部品として使うだけの関数には _ を付けています。
+
+■ 4-1. src/config.ts（設定値）
+
+// Google Cloud のプロジェクトIDはコードに書かず、スクリプト プロパティに保存する。これはそのキー
+const GCP_PROJECT_KEY = "GCP_PROJECT_ID";
+
+// 読み込む BigQuery のテーブル（データセット名.テーブル名）
+const BQ_TABLE = "sales_demo.sales";
+
+const SALES_SHEET = "売上";
+const SUMMARY_SHEET = "集計";
+
+// 「売上」シートの見出し（BigQuery の SELECT と同じ並び）
+const SALES_HEADER = ["注文番号", "日付", "担当者", "顧客", "商品", "数量", "単価", "金額"];
+
+■ 4-2. src/sheet.ts（紐づいたスプレッドシートを取得する部品）
+
+// このスクリプトが紐づいているスプレッドシートを返す
+function getSpreadsheet_(): GoogleAppsScript.Spreadsheet.Spreadsheet {
+  // スプレッドシートに紐づいていないスクリプトでは null が返る（型定義には null がないので、型を広げて確かめる）
+  const ss: GoogleAppsScript.Spreadsheet.Spreadsheet | null = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    throw new Error("このスクリプトはスプレッドシートに紐づいていません（ステップ2-3を確認）");
+  }
+  // 日付が1日ずれないよう、スプレッドシートとスクリプト（appsscript.json）のタイムゾーンがそろっているか確かめる
+  const tz = Session.getScriptTimeZone();
+  if (ss.getSpreadsheetTimeZone() !== tz) {
+    throw new Error(`スプレッドシートのタイムゾーンを ${tz} にしてください（スプレッドシートの「ファイル」→「設定」）`);
+  }
+  return ss;
+}
+
+■ 4-3. src/bigquery.ts（BigQueryから取得する）
+
+// BigQuery から売上データを取得し、「売上」シートに書ける形で返す
+// 列の並び：注文番号 | 日付 | 担当者 | 顧客 | 商品 | 数量 | 単価 | 金額
+function fetchSalesFromBigQuery_(): unknown[][] {
+  // サービスが無効だと BigQuery という名前自体がないので、typeof で確かめる
+  if (typeof BigQuery === "undefined") {
+    throw new Error("BigQuery サービスが有効になっていません（appsscript.json を確認）");
+  }
+  const projectId = PropertiesService.getScriptProperties().getProperty(GCP_PROJECT_KEY);
+  if (!projectId) {
+    throw new Error(`スクリプト プロパティ ${GCP_PROJECT_KEY} がありません`);
+  }
+
+  const res = BigQuery.Jobs.query(
+    {
+      query: `SELECT order_id, sale_date, staff, customer, product, quantity, unit_price, amount
+              FROM \`${BQ_TABLE}\`
+              ORDER BY sale_date, order_id`,
+      useLegacySql: false,
+      timeoutMs: 30000,
+      // 処理量が1GBを超えるクエリは、料金がかかる前に失敗させる（大きなテーブルに変えたときの高額請求を防ぐ）
+      maximumBytesBilled: "1000000000",
+    },
+    projectId,
+  );
+  if (!res.jobComplete) {
+    throw new Error("BigQuery のクエリが30秒以内に終わりませんでした");
+  }
+  // shortcut: 最初の1ページ分（最大約10MB）だけ取得する。超える場合は pageToken で続きを取得する
+  if (res.pageToken) {
+    throw new Error("結果が1ページに収まりません。SQL で件数を絞ってください");
+  }
+
+  return (res.rows ?? []).map((r) => toSheetRow_((r.f ?? []).map((c) => c.v)));
+}
+
+// BigQuery の値はすべて文字列（NULL は null）で返るので、日付と数値を変換する
+function toSheetRow_(values: unknown[]): unknown[] {
+  const [orderId, date, staff, customer, product, quantity, unitPrice, amount] = values;
+  return [
+    asText_(orderId),
+    // 時刻を付けると、スクリプトのタイムゾーン（Asia/Tokyo）の0時になる（日付だけだとUTCの0時＝日本時間の9時になる）
+    date == null ? "" : new Date(`${date}T00:00:00`),
+    asText_(staff),
+    asText_(customer),
+    asText_(product),
+    asNumber_(quantity),
+    asNumber_(unitPrice),
+    asNumber_(amount),
+  ];
+}
+
+// NULL は空にしておき、集計のチェックで行番号付きのエラーにする
+function asNumber_(value: unknown): number | "" {
+  return value == null ? "" : Number(value);
+}
+
+// 「=」などで始まる文字はシートで数式として動いてしまうので、先頭に ' を付けて文字として書く
+function asText_(value: unknown): string {
+  const s = value == null ? "" : String(value);
+  return /^[=+\-@]/.test(s) ? `'${s}` : s;
+}
+
+■ 4-4. src/sales.ts（集計ロジック）
+
+type SummaryRow = [month: string, staff: string, count: number, quantity: number, total: number];
+
+// BigQuery から取得した売上データを月別・担当者別に集計する（おかしい行があればエラーで止める）
+// 並び順：月の古い順、同じ月の中では売上の多い順
+// 列の並び：注文番号 | 日付 | 担当者 | 顧客 | 商品 | 数量 | 単価 | 金額
+function summarizeByMonthAndStaff_(rows: unknown[][]): SummaryRow[] {
+  const totals = new Map<string, SummaryRow>();
+
+  rows.forEach((row, i) => {
+    const date = row[1];
+    const staff = row[2];
+    const quantity = row[5];
+    const amount = row[7];
+    // 間違ったデータを飛ばすと合計がずれるので、行番号を出して止める
+    if (
+      !(date instanceof Date) || isNaN(date.getTime()) ||
+      typeof staff !== "string" || staff === "" ||
+      typeof quantity !== "number" || !Number.isFinite(quantity) ||
+      typeof amount !== "number" || !Number.isFinite(amount)
+    ) {
+      throw new Error(`売上データの${i + 1}行目（注文番号：${String(row[0])}）が正しくありません（日付・担当者・数量・金額を確認）`);
+    }
+    // 月はスクリプトのタイムゾーン（appsscript.json の Asia/Tokyo）で判定される
+    const month = `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, "0")}`;
+    const key = `${month}\t${staff}`;
+    const t = totals.get(key) ?? [month, staff, 0, 0, 0];
+    t[2] += 1;
+    t[3] += quantity;
+    t[4] += amount;
+    totals.set(key, t);
+  });
+
+  return Array.from(totals.values()).sort((a, b) => a[0].localeCompare(b[0]) || b[4] - a[4]);
+}
+
+■ 4-5. src/main.ts（GASから実行する関数）
+
+// ① BigQuery から取得して集計し、「売上」シートと「集計」シートを書き直す
+function importAndSummarize(): void {
+  const ss = getSpreadsheet_();
+  // 取得・検証・集計がすべて成功してからシートを書き換える（途中で失敗しても、シートは前回のまま残る）
+  const rows = fetchSalesFromBigQuery_();
+  if (rows.length === 0) {
+    throw new Error("BigQuery の結果が0件でした（シートは更新していません）");
+  }
+  const summary = summarizeByMonthAndStaff_(rows);
+  writeSales_(ss, rows);
+  writeSummary_(ss, summary);
+}
+
+// 「売上」シートを丸ごと書き直す
+function writeSales_(ss: GoogleAppsScript.Spreadsheet.Spreadsheet, rows: unknown[][]): void {
+  const data = [SALES_HEADER, ...rows];
+  const sheet = ss.getSheetByName(SALES_SHEET) ?? ss.insertSheet(SALES_SHEET);
+  sheet.clear();
+  sheet.getRange(1, 1, data.length, SALES_HEADER.length).setValues(data);
+  sheet.getRange(2, 2, rows.length, 1).setNumberFormat("yyyy/mm/dd");
+  sheet.getRange(2, 6, rows.length, 3).setNumberFormat("#,##0"); // 数量・単価・金額
+}
+
+// 「集計」シートを丸ごと書き直す
+function writeSummary_(ss: GoogleAppsScript.Spreadsheet.Spreadsheet, summary: SummaryRow[]): void {
+  const table = [["月", "担当者", "件数", "数量合計", "売上合計"], ...summary];
+  const out = ss.getSheetByName(SUMMARY_SHEET) ?? ss.insertSheet(SUMMARY_SHEET);
+  out.clear();
+  // 月（"2026/09"）が日付に自動変換されないよう、先に書式を文字にしておく
+  out.getRange(2, 1, summary.length, 1).setNumberFormat("@");
+  out.getRange(1, 1, table.length, 5).setValues(table);
+  out.getRange(2, 4, summary.length, 2).setNumberFormat("#,##0");
+  out.getRange("G1").setValue(`最終更新：${Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy/MM/dd HH:mm")}`);
+}
+
+// ②（任意）毎日9時台に importAndSummarize を自動で実行する
+function createDailyTrigger(): void {
+  // 何度実行しても1つだけになるよう、既存のトリガーを消してから作る
+  ScriptApp.getProjectTriggers()
+    .filter((t) => t.getHandlerFunction() === "importAndSummarize")
+    .forEach((t) => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger("importAndSummarize").timeBased().everyDays(1).atHour(9).create();
+}
+
+
+============================================================
+ステップ5：アップロードしてエディタを開く
+============================================================
+
+ターミナルで次を実行します。
+
+  npm run push
+
+型チェックと変換のあと、アップロードが行われます。最後に「Pushed 6 files at （時刻）.」と表示されれば成功です（appsscript.json と5つの .js）。型エラーがあると、エラーが表示されてアップロードの前に止まります。
+
+続けて、GASのエディタを開きます。
+
+  npm run open
+
+ブラウザでGASのエディタが開きます。開かない場合は、ステップ0-3のスプレッドシートを開き、メニューの「拡張機能」→「Apps Script」をクリックします。
+
+左のファイル一覧に bigquery.gs、config.gs、main.gs、sales.gs、sheet.gs の5つ、「サービス」に BigQuery が表示されていれば、アップロードは成功です。各ファイルの1行目にある "use strict"; は、tsc が付けたものです。そのままで問題ありません。
+
+
+============================================================
+ステップ6：プロジェクトIDをスクリプト プロパティに保存する
+============================================================
+
+  1) GASのエディタの左端に縦に並んだアイコンのうち、一番下の歯車（プロジェクトの設定）をクリックします
+  2) 画面を一番下までスクロールし、「スクリプト プロパティ」の欄を表示します
+  3) 「スクリプト プロパティを追加」をクリックします
+     （「スクリプト プロパティを編集」と表示されている場合は、それをクリックしてから「スクリプト プロパティを追加」をクリックします）
+  4) 新しくできた行に、次のように入力します（前後に空白が入らないように注意してください）
+
+     プロパティ       値
+     ---------------  ------------------------------------------
+     GCP_PROJECT_ID   ステップ1-2で控えたプロジェクトID（例：bigquery-api-123456）
+
+  5) 「スクリプト プロパティを保存」をクリックします
+  6) GCP_PROJECT_ID が表示されればOKです
+  7) 左端の「<>」（エディタ）のアイコンをクリックして、コードの画面に戻ります
+
+プロジェクトIDを控え忘れたときは、Google Cloud コンソールの画面上部のプロジェクト選択ボタンをクリックすると、一覧の「ID」の列で確かめられます。
+
+
+============================================================
+ステップ7：取り込みと集計を実行する
+============================================================
+
+■ 7-1. importAndSummarize を実行する（初回は承認が必要です）
+
+  1) 左のファイル一覧で main.gs をクリックします
+  2) 画面上部の関数メニュー（「▷ 実行」「デバッグ」の右）で importAndSummarize を選びます
+  3) 「▷ 実行」をクリックします
+
+  ※ 関数メニューには、開いているファイルの関数だけが表示されます。bigquery.gs などを開いていると、関数名が _ で終わる部品用の関数しかないため、「関数なし」と表示されます。importAndSummarize と createDailyTrigger は main.gs にあります
+
+初回は承認を求められます。
+
+  1) 「承認が必要です」の画面で「権限を確認」をクリックします
+  2) 別のウィンドウが開くので、ステップ2-2でログインしたアカウントを選びます
+  3) 「このアプリは Google で確認されていません」と表示されたら、左下の「詳細」をクリックします（青い「安全なページに戻る」はクリックしません）。表示されるデベロッパーのメールアドレスが自分のアカウントであることを確かめてから、下に表示される「gas-bigquery-sales-summary（安全ではないページ）に移動」をクリックします
+  4) 権限の一覧に、このスプレッドシートの表示・編集、トリガー（ユーザーがいないときの実行）、BigQuery（データの表示）の3つだけが表示されていることを確かめます。チェックボックスが表示された場合は、すべてにチェックを入れます（「すべて選択」があれば、それにチェックを入れます）
+  5) 「続行」（画面によっては「許可」）をクリックします
+
+3)の警告は、自分で作った、まだ審査を受けていないスクリプトには必ず表示されるものです。自分で作ったコードであれば、進んで問題ありません。人から渡されたスクリプトでこの画面が表示された場合は、中身を確かめるまで許可しないでください。
+
+許可すると、ウィンドウが閉じて、そのまま importAndSummarize が実行されます。画面下の「実行ログ」に「実行開始」「実行完了」の2行だけが表示されれば成功です（数秒〜十数秒かかります）。2回目からは承認画面は表示されません。
+
+importAndSummarize は、成功したときにはログを出しません（担当者名や金額などのデータをログに残さないためです）。エラーのときは、赤い行にメッセージが表示されるので、「よくあるトラブル」で対処を探します。
+
+■ 7-2. 結果を確かめる
+
+ステップ0-3で作ったスプレッドシート「営業実績集計」を開きます（タブを閉じた場合は、Googleドライブ（https://drive.google.com/）の上部の検索欄に「営業実績集計」と入力して開きます）。開いたままだった場合は、⌘ + R で再読み込みします。
+
+画面下のシートのタブに、「シート1」と、新しく作られた「売上」「集計」が並んでいます。「シート1」は使わないので、削除してもかまいません。
+
+画面下のシートのタブで「売上」をクリックし、次を確かめます。
+
+  - 見出し1行と、データ30行（S-0001〜S-0030）が入っていること
+  - 日付が 2026/09/01 の形で表示されること（セルをクリックしたとき、上の数式バーに時刻が付いていなければ、0時で保存できています）
+  - 数量・単価・金額が 300,000 のようにカンマ区切りで表示されること
+
+次に「集計」のタブをクリックします。次のようになれば成功です。
+
+  月       担当者  件数  数量合計  売上合計    最終更新：2026/11/28 10:00
+  2026/09  鈴木       3        12   558,000
+  2026/09  佐藤       3        16   450,000
+  2026/09  高橋       2         5   182,000
+  2026/09  田中       2         7   100,000
+  2026/10  高橋       3        14   765,000
+  2026/10  田中       3        17   426,000
+  2026/10  佐藤       2         4   174,000
+  2026/10  鈴木       2        10   124,000
+  2026/11  佐藤       3        12   492,000
+  2026/11  田中       2         5   466,000
+  2026/11  鈴木       3        11   354,000
+  2026/11  高橋       2         8   348,000
+
+月の古い順に並び、同じ月の中では売上の多い順に並びます。月ごとの売上合計は、ステップ1-9の②のSQLの結果と一致します。
+
+BigQuery側のデータを変えてから importAndSummarize をもう一度実行すると、シートにも反映されます（サンドボックスではDMLが使えないので、データを変えるときは、CSVを直してテーブルを作り直します）。
+
+「売上」シートと「集計」シートは、実行のたびに丸ごと書き直されます。手で入力した内容は消えるので、データの追加や修正はBigQuery側で行ってください。
+
+■ 7-3. 毎日自動で取り込み・集計する（任意）
+
+  1) 左のファイル一覧で main.gs をクリックします
+  2) 関数メニューで createDailyTrigger を選び、「▷ 実行」をクリックします
+  3) 実行ログに「実行完了」と表示されたら、左端のアイコンのうち、目覚まし時計の形のアイコン（トリガー）をクリックします
+  4) 一覧に、関数が importAndSummarize のトリガーが1つ表示されればOKです
+
+次の9時台から自動で実行され、「集計」シートのG1の最終更新の日時が変わります。createDailyTrigger は何回実行しても、トリガーは1つだけになります。
+
+トリガーは、作った人のアカウントで動きます。そのアカウントが使えなくなると（異動・退職など）、自動実行が止まります。
+
+自動の実行が失敗すると、トリガーを作ったアカウントにエラー通知のメールが届きます。実行の履歴とエラーの内容は、左端のアイコンのうち「≡」に「▶」が付いた形のアイコン（実行数）をクリックすると確認できます。
+
+止めたいときは、トリガーの画面で importAndSummarize の行にマウスを合わせ、右端に表示される「︙」をクリックして「トリガーを削除」を選び、確認の画面で削除します。
+
+■ コードを直したとき
+
+  1) src の .ts ファイルを直して保存します
+  2) ターミナルで npm run push を実行します
+  3) GASのエディタのページを再読み込みしてから（⌘ + R）、関数を実行します
+
+エディタで直接コードを書き換えないでください。次に npm run push したときに、上書きされて消えます。
+
+■ スプレッドシートを共有するときの注意
+
+データを見るだけの人は「閲覧者」で共有してください。編集者は「拡張機能」→「Apps Script」から、コードやスクリプト プロパティ（GCP_PROJECT_ID）を見たり書き換えたりできます。毎日のトリガーはトリガーを作った人の権限で動くため、編集者がコードを書き換えると、作った人が読める BigQuery のデータをシートに書き出させることができてしまいます。
+
+シートに取り込んだデータ（担当者名や顧客名など）は、BigQuery の権限がない人にも見えます。共有する相手は必要な人だけにし、「リンクを知っている全員」に公開する設定は使わないでください。
+
+
+============================================================
+よくあるトラブル
+============================================================
+
+● 「BigQuery API has not been used in project ○○ before or it is disabled」というエラー
+  対処：ステップ1-4を行います。反映に数分かかることがあります
+
+● 「Access Denied: ... bigquery.jobs.create」「403」というエラー
+  原因：GCP_PROJECT_ID が違うか、実行しているアカウントにそのプロジェクトの権限がありません
+  対処：GCP_PROJECT_ID がプロジェクト名（bigquery-api）ではなくID（bigquery-api-…）になっているか確認します。ステップ0-2のとおり、同じアカウントで実行しているかも確認します
+
+● 「Not found: Dataset」「Not found: Table」というエラー
+  原因：データセット名・テーブル名が違うか、サンドボックスの60日の期限でテーブルが削除されました
+  対処：config.ts の BQ_TABLE を確認します。削除された場合は、ステップ1-8をやり直します
+
+● 「このスクリプトはスプレッドシートに紐づいていません」というエラー
+  原因：ステップ2-3で --parentId を付けずにGASプロジェクトを作りました
+  対処：.clasp.json を削除し（rm .clasp.json）、ステップ2-3を --parentId 付きでやり直してから、ステップ3-1の dist/appsscript.json を貼り直し、ステップ5〜7を行います
+
+● 「スプレッドシートのタイムゾーンを Asia/Tokyo にしてください」というエラー
+  対処：ステップ0-3の3)〜4)でタイムゾーンを「(GMT+09:00) Tokyo」にして、もう一度実行します（シートは書き換えられていません）
+
+● 「スクリプト プロパティ GCP_PROJECT_ID がありません」というエラー
+  対処：ステップ6の手順で、スクリプト プロパティに GCP_PROJECT_ID を追加します
+
+● 「BigQuery サービスが有効になっていません」というエラー
+  対処：dist/appsscript.json がステップ3-1の内容になっているか確認し、npm run push します
+
+● 「売上データの○行目（注文番号：…）が正しくありません」というエラー
+  原因：BigQueryのデータで、日付・担当者・数量・金額のどれかが NULL（空）の行があります（シートは更新されません）
+  対処：ステップ1-9の①のSQLで、その注文番号の行を確かめ、BigQuery側のデータを直します
+
+● claspで「Apps Script API が有効になっていない」という内容のエラー
+  対処：ステップ0-1の設定をオンにします
+
+● npm run push が途中で止まる
+  原因：型エラーがあります
+  対処：ターミナルに表示されたエラーを直してから、もう一度実行します
+
+
+============================================================
+参考
+============================================================
+
+- google/clasp（GitHub）：clasp 3のコマンド
+  https://github.com/google/clasp
+- Apps Script：マニフェストでスコープ（oauthScopes）を設定する
+  https://developers.google.com/apps-script/concepts/scopes
+- Apps Script：プロパティサービス（スクリプト プロパティ）
+  https://developers.google.com/apps-script/guides/properties
+- Apps Script：BigQuery サービス（高度なサービス）
+  https://developers.google.com/apps-script/advanced/bigquery
+- BigQuery：サンドボックスを使用して BigQuery を試す
+  https://cloud.google.com/bigquery/docs/sandbox
